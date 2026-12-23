@@ -1,0 +1,225 @@
+
+name: Placement Portal CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: placement_test
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test_user -d placement_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run application tests (replace with real command)
+        run: |
+          echo "UNTESTED PLACEHOLDER: replace with the application's test command."
+          # ./mvnw test
+
+  build-and-publish:
+    name: Build and publish immutable image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      image_uri: ${{ steps.image.outputs.image_uri }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        id: image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          IMAGE_URI="$REGISTRY/$ECR_REPOSITORY:$SHA"
+
+          docker build -t "$IMAGE_URI" .
+          # UNTESTED: add approved image/dependency scanning.
+          docker push "$IMAGE_URI"
+
+          DIGEST=$(aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$SHA" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text)
+
+          echo "image_uri=$REGISTRY/$ECR_REPOSITORY@$DIGEST" >> "$GITHUB_OUTPUT"
+
+  deploy-staging:
+    name: Deploy to staging and verify
+    needs: build-and-publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Render staging task definition
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: ecs-task-definition.json
+          container-name: ${{ vars.CONTAINER_NAME }}
+          image: ${{ needs.build-and-publish.outputs.image_uri }}
+
+      - name: Deploy staging task definition
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          service: ${{ vars.STAGING_SERVICE }}
+          cluster: ${{ vars.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+      - name: Staging readiness and smoke test
+        env:
+          BASE_URL: ${{ vars.STAGING_BASE_URL }}
+        run: |
+          set -euo pipefail
+          curl --fail --retry 10 --retry-delay 6 \
+            "$BASE_URL/actuator/health/readiness"
+          # UNTESTED: add safe, non-destructive API smoke tests.
+
+  deploy-production:
+    name: Deploy to production with rollback
+    needs: [build-and-publish, deploy-staging]
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Capture previous known-good task definition
+        id: previous
+        env:
+          CLUSTER: ${{ vars.ECS_CLUSTER }}
+          SERVICE: ${{ vars.PRODUCTION_SERVICE }}
+        run: |
+          set -euo pipefail
+          TASK_DEF_ARN=$(aws ecs describe-services \
+            --cluster "$CLUSTER" --services "$SERVICE" \
+            --query 'services[0].taskDefinition' --output text)
+          test -n "$TASK_DEF_ARN"
+          test "$TASK_DEF_ARN" != "None"
+          echo "task_definition=$TASK_DEF_ARN" >> "$GITHUB_OUTPUT"
+
+      - name: Render production task definition
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: ecs-task-definition.json
+          container-name: ${{ vars.CONTAINER_NAME }}
+          image: ${{ needs.build-and-publish.outputs.image_uri }}
+
+      - name: Deploy production task definition
+        id: deploy
+        continue-on-error: true
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          service: ${{ vars.PRODUCTION_SERVICE }}
+          cluster: ${{ vars.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+      - name: Production health check
+        id: health
+        continue-on-error: true
+        env:
+          BASE_URL: ${{ vars.PRODUCTION_BASE_URL }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$DEPLOY_OUTCOME" != "success" ]]; then
+            echo "Deployment action failed or timed out."
+            exit 1
+          fi
+
+          for attempt in $(seq 1 10); do
+            if curl --fail --silent --show-error \
+              "$BASE_URL/actuator/health/readiness"; then
+              exit 0
+            fi
+            sleep 6
+          done
+          exit 1
+
+      - name: Roll back to previous known-good task definition
+        id: rollback
+        if: steps.health.outcome == 'failure'
+        env:
+          CLUSTER: ${{ vars.ECS_CLUSTER }}
+          SERVICE: ${{ vars.PRODUCTION_SERVICE }}
+          PREVIOUS_TASK_DEF: ${{ steps.previous.outputs.task_definition }}
+        run: |
+          set -euo pipefail
+          aws ecs update-service \
+            --cluster "$CLUSTER" \
+            --service "$SERVICE" \
+            --task-definition "$PREVIOUS_TASK_DEF"
+
+          aws ecs wait services-stable \
+            --cluster "$CLUSTER" \
+            --services "$SERVICE"
+
+          echo "Rollback completed."
+
+      - name: Report rollback failure
+        if: failure() && steps.health.outcome == 'failure'
+        run: |
+          echo "CRITICAL: Rollback failed or could not be verified."
+          echo "Escalate to the release owner/on-call engineer."
+
+      - name: Fail workflow if production health check failed
+        if: steps.health.outcome == 'failure'
+        run: |
+          echo "Production health check failed; rollback was attempted."
+          exit 1
